@@ -1,6 +1,6 @@
 {
   "name": "dehuff",
-  "version": "0.9.0",
+  "version": "0.9.1",
   "description": "Huff language decompiler",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",

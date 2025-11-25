@@ -1,8 +1,10 @@
 import { OPCODES } from './opcodes';
 import { lookupSignatures } from './sourcify';
+import { Buffer } from 'buffer';
 
 export class Decompiler {
   private bytecode: Uint8Array;
+  private metadataComments: string[] = [];
 
   constructor(bytecodeHex: string) {
     const cleanHex = bytecodeHex.startsWith('0x') ? bytecodeHex.slice(2) : bytecodeHex;
@@ -12,6 +14,83 @@ export class Decompiler {
     this.bytecode = new Uint8Array(
       cleanHex.match(/.{1,2}/g)?.map((byte) => parseInt(byte, 16)) || []
     );
+    this.processMetadata();
+  }
+
+  private processMetadata() {
+    if (this.bytecode.length < 2) return;
+
+    const len1 = this.bytecode[this.bytecode.length - 2];
+    const len2 = this.bytecode[this.bytecode.length - 1];
+    const length = (len1 << 8) | len2;
+
+    // Sanity check: length shouldn't be larger than bytecode
+    if (length > this.bytecode.length - 2) return;
+
+    // Extract metadata block
+    const metadataStart = this.bytecode.length - 2 - length;
+    const metadata = this.bytecode.slice(metadataStart, this.bytecode.length - 2);
+    const metadataHex = Buffer.from(metadata).toString('hex');
+
+    let foundMetadata = false;
+
+    // Check for 'solc' version
+    // CBOR: 0x64 's' 'o' 'l' 'c' (key) followed by 0x43 (byte string length 3) + 3 bytes version
+    const solcMatch = this.findByteSequence(metadataHex, '64736f6c6343');
+    if (solcMatch !== -1) {
+      const versionHex = metadataHex.slice(solcMatch + 12, solcMatch + 18);
+      if (versionHex.length === 6) {
+        const major = parseInt(versionHex.slice(0, 2), 16);
+        const minor = parseInt(versionHex.slice(2, 4), 16);
+        const patch = parseInt(versionHex.slice(4, 6), 16);
+        this.metadataComments.push(`// Solc Version: ${major}.${minor}.${patch}`);
+        foundMetadata = true;
+      }
+    }
+
+    // Check for IPFS hash
+    // CBOR: 0x64 'i' 'p' 'f' 's' (key) followed by 0x58 (1 byte length) + length byte + data
+    const ipfsMatch = this.findByteSequence(metadataHex, '646970667358');
+    if (ipfsMatch !== -1) {
+      const lenHex = metadataHex.slice(ipfsMatch + 12, ipfsMatch + 14);
+      const len = parseInt(lenHex, 16);
+      const hashHex = metadataHex.slice(ipfsMatch + 14, ipfsMatch + 14 + (len * 2));
+      this.metadataComments.push(`// Metadata IPFS: 0x${hashHex}`);
+      foundMetadata = true;
+    }
+
+    // Check for bzzr0 (Swarm)
+    const bzzr0Match = this.findByteSequence(metadataHex, '65627a7a723058');
+    if (bzzr0Match !== -1) {
+      const lenHex = metadataHex.slice(bzzr0Match + 14, bzzr0Match + 16);
+      const len = parseInt(lenHex, 16);
+      const hashHex = metadataHex.slice(bzzr0Match + 16, bzzr0Match + 16 + (len * 2));
+      this.metadataComments.push(`// Metadata Swarm (bzzr0): 0x${hashHex}`);
+      foundMetadata = true;
+    }
+
+    // Check for bzzr1 (Swarm)
+    const bzzr1Match = this.findByteSequence(metadataHex, '65627a7a723158');
+    if (bzzr1Match !== -1) {
+      const lenHex = metadataHex.slice(bzzr1Match + 14, bzzr1Match + 16);
+      const len = parseInt(lenHex, 16);
+      const hashHex = metadataHex.slice(bzzr1Match + 16, bzzr1Match + 16 + (len * 2));
+      this.metadataComments.push(`// Metadata Swarm (bzzr1): 0x${hashHex}`);
+      foundMetadata = true;
+    }
+
+    if (foundMetadata) {
+      // Remove metadata from bytecode
+      this.bytecode = this.bytecode.slice(0, metadataStart);
+    }
+  }
+
+  private findByteSequence(hexData: string, sequence: string): number {
+    let index = hexData.indexOf(sequence);
+    while (index !== -1 && index % 2 !== 0) {
+      index = hexData.indexOf(sequence, index + 1);
+    }
+    return index;
   }
 
   private findJumpdests(): Map<number, string> {
@@ -51,7 +130,9 @@ export class Decompiler {
         const selector = this.bytecode.slice(scanPc + 1, scanPc + 5);
         if (selector.length === 4) {
           const selectorHex = Array.from(selector).map(b => b.toString(16).padStart(2, '0')).join('');
-          potentialSelectors.push(selectorHex);
+          if (selectorHex.toLowerCase() !== 'ffffffff') {
+            potentialSelectors.push(selectorHex);
+          }
         }
         scanPc += 5;
         continue;
@@ -118,7 +199,7 @@ export class Decompiler {
         }
 
         // Check for function selector (4 bytes)
-        if (size === 4 && signatureMap.has(hexStr)) {
+        if (size === 4 && signatureMap.has(hexStr) && !isSentinel) {
           const sig = signatureMap.get(hexStr)!;
           const funcName = sig.split('(')[0];
           currentLine.push(`__FUNC_SIG(${funcName})`);
@@ -192,6 +273,10 @@ export class Decompiler {
     }).join('\n');
 
     let header = '';
+
+    if (this.metadataComments.length > 0) {
+      header += this.metadataComments.join('\n') + '\n\n';
+    }
 
     // Invert the maps: signature -> list of original bytes
     const funcToSelectors = new Map<string, string[]>();
